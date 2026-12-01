@@ -79,18 +79,22 @@ class Store:
         return not zcli.is_stale(ts, self.ctx.claim_timeout_h)
 
     def signature(self) -> str:
-        """Cheap change detector: file count + newest mtime under the store (excluding its .git)."""
+        """Cheap change detector: file count + newest mtime under the store and the watched docs (excluding .git)."""
         n, newest = 0, 0
-        for root, dirs, files in os.walk(self.ctx.records):
-            dirs[:] = [d for d in dirs if d != ".git"]
-            for name in files:
-                if name.endswith((".tmp", ".duckdb")) or name in ("STATUS.md", "index.json"):
-                    continue
-                try:
-                    newest = max(newest, os.stat(os.path.join(root, name)).st_mtime_ns)
-                    n += 1
-                except OSError:
-                    pass
+        roots = [self.ctx.records, self.ctx.root / ".agents" / "mailbox", self.ctx.root / "docs" / "decisions"]
+        for base in roots:
+            if not base.is_dir():
+                continue
+            for root, dirs, files in os.walk(base):
+                dirs[:] = [d for d in dirs if d != ".git"]
+                for name in files:
+                    if name.endswith((".tmp", ".duckdb")) or name in ("STATUS.md", "index.json"):
+                        continue
+                    try:
+                        newest = max(newest, os.stat(os.path.join(root, name)).st_mtime_ns)
+                        n += 1
+                    except OSError:
+                        pass
         return f"{n}-{newest}"
 
 
@@ -369,8 +373,112 @@ def frag_item(store: Store, iid: str) -> str:
 </div>"""
 
 
+def parse_fm(text: str) -> dict:
+    """Read the frontmatter of a decision or mailbox file. Simple keys only. Lists use [brackets]."""
+    m = re.match(r"---\n(.*?)\n---", text, re.S)
+    if not m:
+        return {}
+    out: dict = {}
+    for line in m.group(1).splitlines():
+        key, sep, val = line.partition(":")
+        if not sep or not key.strip() or key.startswith(" "):
+            continue
+        val = val.strip()
+        if val.startswith("[") and val.endswith("]"):
+            out[key.strip()] = [v.strip().strip('"') for v in val[1:-1].split(",") if v.strip()]
+        else:
+            out[key.strip()] = val.strip('"')
+    return out
+
+
+def load_decisions(store: Store) -> list[dict]:
+    rows = []
+    for f in sorted((store.ctx.root / "docs" / "decisions").glob("[0-9]*.md")):
+        try:
+            fm = parse_fm(f.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        if isinstance(fm.get("topics"), str):
+            fm["topics"] = [fm["topics"]] if fm["topics"] else []
+        if fm.get("id"):
+            rows.append({**fm, "file": f.name})
+    return rows
+
+
+def load_mailbox(store: Store, limit: int = 100) -> list[dict]:
+    rows = []
+    for f in (store.ctx.root / ".agents" / "mailbox").glob("*/*/*.md"):
+        try:
+            fm = parse_fm(f.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        m = re.search(r"agent_no:\s*(\w+)", str(fm.get("from", "")))
+        rows.append({
+            "file": f.name,
+            "box": f.parent.name,
+            "agent": m.group(1) if m else f.parent.parent.name,
+            "ts": fm.get("ts", ""),
+            "to": fm.get("to", "—"),
+            "kind": fm.get("kind", "—"),
+            "needs": fm.get("needs", "none"),
+            "zeb": fm.get("zeb_item", "null"),
+        })
+    rows.sort(key=lambda r: (r["ts"], r["file"]), reverse=True)
+    return rows[:limit]
+
+
+def frag_decisions(store: Store, topic: str = "", status: str = "") -> str:
+    rows = [d for d in load_decisions(store)
+            if (not topic or topic in d.get("topics", []))
+            and (not status or d.get("status") == status)]
+    if not rows:
+        return '<p class="quiet">No decisions match.</p>'
+    items = "".join(
+        f'<li><span class="mono">{e(d["id"])}</span> {e(d.get("title", ""))} '
+        f'<em>{e(d.get("status", ""))} · {e(", ".join(d.get("topics", [])))}</em></li>'
+        for d in rows)
+    return f'<ul class="decisions">{items}</ul>'
+
+
+def frag_mailbox(store: Store) -> str:
+    rows = load_mailbox(store)
+    if not rows:
+        return '<p class="quiet">No mailbox messages.</p>'
+    items = []
+    for r in rows:
+        hot = "hot" if r["needs"] in ("human", "architect") else ""
+        zeb = "" if r["zeb"] in ("", "null") else f' <span class="meta">{e(r["zeb"])}</span>'
+        items.append(
+            f'<li class="{hot}"><span class="mono">{e(r["ts"])}</span> '
+            f'{e(r["agent"])} → {e(r["to"])} <em>{e(r["kind"])}</em> '
+            f'<span class="flag">{e(r["needs"])}</span> <span class="meta">{e(r["box"])}</span>{zeb}</li>')
+    return '<ul class="mailbox">' + "".join(items) + "</ul>"
+
+
+def frag_ledger(store: Store) -> str:
+    decs = load_decisions(store)
+    topics = sorted({t for d in decs for t in d.get("topics", [])})
+    statuses = sorted({d.get("status", "") for d in decs if d.get("status")})
+    topic_opts = "".join(f'<option value="{e(t)}">{e(t)}</option>' for t in topics)
+    status_opts = "".join(f'<option value="{e(s)}">{e(s)}</option>' for s in statuses)
+    return f"""
+<section class="ledger-extra">
+  <h3>Decisions</h3>
+  <form id="dec-filter" class="filters">
+    <label>Topic <select name="topic"><option value="">all</option>{topic_opts}</select></label>
+    <label>Status <select name="status"><option value="">all</option>{status_opts}</select></label>
+  </form>
+  <div id="decisions" hx-get="/f/decisions" hx-include="#dec-filter"
+       hx-trigger="load, sse:changed, change from:#dec-filter" hx-swap="innerHTML"></div>
+  <h3>Mailbox</h3>
+  <div id="mailbox" hx-get="/f/mailbox" hx-trigger="load, sse:changed" hx-swap="innerHTML"></div>
+</section>"""
+
+
+
 def page(store: Store) -> str:
     name = store.ctx.root.name
+    extra_html = frag_ledger(store)
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -393,7 +501,7 @@ def page(store: Store) -> str:
   </section>
   <aside class="panel" hx-get="/f/panel" hx-trigger="load, sse:changed" hx-swap="innerHTML"></aside>
 </main>
-<div id="drawer"></div>
+{extra_html}<div id="drawer"></div>
 <script>
   const live = document.getElementById('live');
   document.body.addEventListener('htmx:sseOpen', () => {{ live.className = 'on'; live.textContent = '● LIVE'; }});
@@ -457,6 +565,11 @@ def make_handler(store: Store, watcher: Watcher):
                     name = path[len("/static/"):]
                     if name in STATIC:
                         return self.send(200, (HERE / "static" / name).read_bytes(), STATIC[name])
+                if path == "/f/decisions":
+                    q = parse_qs(url.query)
+                    return self.send(200, frag_decisions(store, (q.get("topic") or [""])[0], (q.get("status") or [""])[0]))
+                if path == "/f/mailbox":
+                    return self.send(200, frag_mailbox(store))
                 if path == "/events":
                     return self.stream()
                 self.send(404, "not found", "text/plain")
