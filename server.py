@@ -79,18 +79,22 @@ class Store:
         return not zcli.is_stale(ts, self.ctx.claim_timeout_h)
 
     def signature(self) -> str:
-        """Cheap change detector: file count + newest mtime under the store (excluding its .git)."""
+        """Cheap change detector: file count + newest mtime under the store and the watched docs (excluding .git)."""
         n, newest = 0, 0
-        for root, dirs, files in os.walk(self.ctx.records):
-            dirs[:] = [d for d in dirs if d != ".git"]
-            for name in files:
-                if name.endswith((".tmp", ".duckdb")) or name in ("STATUS.md", "index.json"):
-                    continue
-                try:
-                    newest = max(newest, os.stat(os.path.join(root, name)).st_mtime_ns)
-                    n += 1
-                except OSError:
-                    pass
+        roots = [self.ctx.records, self.ctx.root / ".agents" / "mailbox", self.ctx.root / "docs" / "decisions"]
+        for base in roots:
+            if not base.is_dir():
+                continue
+            for root, dirs, files in os.walk(base):
+                dirs[:] = [d for d in dirs if d != ".git"]
+                for name in files:
+                    if name.endswith((".tmp", ".duckdb")) or name in ("STATUS.md", "index.json"):
+                        continue
+                    try:
+                        newest = max(newest, os.stat(os.path.join(root, name)).st_mtime_ns)
+                        n += 1
+                    except OSError:
+                        pass
         return f"{n}-{newest}"
 
 
@@ -391,9 +395,11 @@ def load_decisions(store: Store) -> list[dict]:
     rows = []
     for f in sorted((store.ctx.root / "docs" / "decisions").glob("[0-9]*.md")):
         try:
-            fm = parse_fm(f.read_text())
+            fm = parse_fm(f.read_text(encoding="utf-8", errors="replace"))
         except OSError:
             continue
+        if isinstance(fm.get("topics"), str):
+            fm["topics"] = [fm["topics"]] if fm["topics"] else []
         if fm.get("id"):
             rows.append({**fm, "file": f.name})
     return rows
@@ -403,7 +409,7 @@ def load_mailbox(store: Store, limit: int = 100) -> list[dict]:
     rows = []
     for f in (store.ctx.root / ".agents" / "mailbox").glob("*/*/*.md"):
         try:
-            fm = parse_fm(f.read_text())
+            fm = parse_fm(f.read_text(encoding="utf-8", errors="replace"))
         except OSError:
             continue
         m = re.search(r"agent_no:\s*(\w+)", str(fm.get("from", "")))
@@ -417,7 +423,7 @@ def load_mailbox(store: Store, limit: int = 100) -> list[dict]:
             "needs": fm.get("needs", "none"),
             "zeb": fm.get("zeb_item", "null"),
         })
-    rows.sort(key=lambda r: r["file"], reverse=True)
+    rows.sort(key=lambda r: (r["ts"], r["file"]), reverse=True)
     return rows[:limit]
 
 
